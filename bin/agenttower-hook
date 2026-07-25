@@ -1,0 +1,127 @@
+#!/bin/sh
+# agenttower hook sink for Claude Code / Codex / Hermes hook events.
+#   usage (in hooks config): agenttower-hook claude|codex|hermes
+# Reads the hook JSON on stdin, maintains one state file per session in
+# $AGENTTOWER_HOME/sessions/<sid>.json. Fast path only: jq + mv.
+
+# Agents launched from the GUI (desktop apps, login items) inherit the stock
+# PATH, which lacks Homebrew - jq would be invisible and every event lost.
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+# state records cwds, session ids and approval text: keep it owner-only
+umask 077
+
+AGENT="${1:-claude}"
+HOME_DIR="${AGENTTOWER_HOME:-$HOME/.agenttower}"
+DIR="$HOME_DIR/sessions"
+mkdir -p "$DIR"
+# same config file the switch script reads (e.g. AGENTTOWER_MUTE=1)
+[ -r "$HOME_DIR/config" ] && . "$HOME_DIR/config"
+
+json=$(cat)
+sid=$(printf '%s' "$json" | jq -r '.session_id // empty' 2>/dev/null)
+event=$(printf '%s' "$json" | jq -r '.hook_event_name // empty' 2>/dev/null)
+cwd=$(printf '%s' "$json" | jq -r '.cwd // empty' 2>/dev/null)
+msg=$(printf '%s' "$json" | jq -r '.message // empty' 2>/dev/null)
+[ -n "$event" ] || exit 0
+
+# Find the agent process: nearest ancestor whose command mentions the agent.
+# The wrapper shell (zsh -c 'claude ...') matching too is fine - same tty,
+# same lifetime.
+pid=$PPID
+found=""
+i=0
+while [ "$pid" -gt 1 ] && [ $i -lt 10 ]; do
+  cmd=$(ps -o command= -p "$pid" 2>/dev/null) || break
+  case "$cmd" in
+    *"$AGENT"*) found=$pid; break ;;
+  esac
+  pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
+  [ -n "$pid" ] || break
+  i=$((i + 1))
+done
+apid="${found:-$PPID}"
+
+# codex app-server helpers (Claude's codex plugin, one per worktree) mint a
+# session id per turn - their parent Claude session is the attention unit
+if [ "$AGENT" = codex ] && [ -n "$found" ]; then
+  case "$cmd" in *app-server*) exit 0 ;; esac
+fi
+
+[ -n "$sid" ] || sid="$AGENT-$apid"
+sid=$(printf '%s' "$sid" | tr -c 'A-Za-z0-9_-' '_')
+file="$DIR/$sid.json"
+
+case "$event" in
+  # Claude Code / Codex (hooks.json) events
+  SessionStart)     state=idle ;;
+  UserPromptSubmit) state=running ;;
+  Notification)
+    # red only when genuinely blocked; the 60s-idle "waiting for your input"
+    # notification would otherwise turn every idle session red forever
+    case "$msg" in
+      *[Pp]ermission*|*[Qq]uestion*|*[Aa]pprov*) state=needs_you ;;
+      *) exit 0 ;;
+    esac ;;
+  Stop)             state=done ;;
+  SessionEnd)       rm -f "$file"; exit 0 ;;
+  # Hermes shell-hook events
+  on_session_start) state=idle ;;
+  pre_llm_call|pre_tool_call|post_tool_call|post_approval_response) state=running ;;
+  post_llm_call)    state=done ;;
+  pre_approval_request)
+    # smart-mode approvals are auto-decided by an aux LLM - never red
+    [ "$(printf '%s' "$json" | jq -r '.extra.surface // empty' 2>/dev/null)" = smart ] && exit 0
+    state=needs_you
+    msg=$(printf '%s' "$json" | jq -r '.extra.description // .extra.command // "approval needed"' 2>/dev/null) ;;
+  on_session_end|on_session_finalize|on_session_reset) rm -f "$file"; exit 0 ;;
+  *)                exit 0 ;;
+esac
+
+# Hermes fires the same hooks inside its messaging gateway (Slack etc.), where
+# there is no local window to jump to. Only on_session_start carries a reliable
+# .extra.platform, so that event alone decides whether a session is ours: every
+# later event may only update a file that already exists. Without this a
+# platform-less mid-session event would resurrect a filtered gateway session.
+if [ "$AGENT" = hermes ]; then
+  if [ "$event" = on_session_start ]; then
+    plat=$(printf '%s' "$json" | jq -r '.extra.platform // empty' 2>/dev/null)
+    case "$plat" in
+      ""|cli|tui|terminal) ;;
+      *) rm -f "$file"; exit 0 ;;
+    esac
+  else
+    [ -f "$file" ] || exit 0
+  fi
+fi
+
+old=$(jq -r '.state // empty' "$file" 2>/dev/null)
+[ -n "$cwd" ] || cwd=$(jq -r '.cwd // empty' "$file" 2>/dev/null)
+
+# Process start time fingerprints the pid: a recycled pid running a
+# same-named agent gets a different lstart, so the menu can tell them apart
+# within one boot (the boot-time check only catches reuse across reboots).
+# LC_ALL=C is required, not cosmetic: lstart is locale-formatted, and this runs
+# in the agent's locale while the menu renders in SwiftBar's. Without it the
+# two spellings never match and every session looks recycled.
+# awk '{$1=$1; print}' collapses runs of spaces AND trims the ends, producing
+# exactly the spelling the menu rebuilds from its own ps output.
+pstart=$(LC_ALL=C ps -o lstart= -p "$apid" 2>/dev/null | awk '{$1=$1; print}')
+
+tmp="$file.tmp.$$"
+jq -n --arg sid "$sid" --arg agent "$AGENT" --arg state "$state" \
+      --arg cwd "$cwd" --arg msg "$msg" --argjson pid "$apid" \
+      --arg pstart "$pstart" --argjson ts "$(date +%s)" \
+      '{sid:$sid, agent:$agent, state:$state, cwd:$cwd, msg:$msg, pid:$pid, pstart:$pstart, ts:$ts}' \
+      > "$tmp" && mv "$tmp" "$file"
+
+# Desk notification once per transition into needs_you. Codex is excluded: the
+# ChatGPT app already notifies for its turn-ends via config.toml notify.
+case "$AGENT" in claude|hermes)
+  if [ "$state" = needs_you ] && [ "$old" != needs_you ] && [ -z "${AGENTTOWER_MUTE:-}" ]; then
+    name=$(basename "${cwd:-session}")
+    body="${msg:-Waiting for your input}"
+    osascript -e "display notification \"$(printf '%s' "$body" | tr '"\\' "''")\" with title \"$AGENT needs you: $(printf '%s' "$name" | tr '"\\' "''")\"" >/dev/null 2>&1 &
+  fi ;;
+esac
+exit 0

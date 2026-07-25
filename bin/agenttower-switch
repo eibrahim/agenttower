@@ -1,0 +1,91 @@
+#!/bin/sh
+# Jump to the terminal hosting an agent session.
+#   agenttower-switch <pid> [session-id]
+# tmux pane (any socket) -> select window/pane, switch the attached client,
+# focus the terminal. No pane -> focus whichever app owns the process.
+# Env: AGENTTOWER_TERMINAL (default Ghostty), AGENTTOWER_HOME, DRYRUN=1 to print.
+
+# SwiftBar spawns us with the stock GUI PATH, which lacks Homebrew
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+pid="$1"
+sid="$2"
+[ -n "$pid" ] || { echo "usage: agenttower-switch <pid> [session-id]" >&2; exit 2; }
+
+HOME_DIR="${AGENTTOWER_HOME:-$HOME/.agenttower}"
+# SwiftBar launches us with no shell environment, so a variable exported in a
+# profile never reaches here. The config file is the mechanism that does.
+[ -r "$HOME_DIR/config" ] && . "$HOME_DIR/config"
+TERM_APP="${AGENTTOWER_TERMINAL:-Ghostty}"
+
+run() { if [ -n "$DRYRUN" ]; then echo "+ $*"; else "$@"; fi }
+[ -n "${DRYRUN:-}" ] && echo "+ terminal: $TERM_APP"
+
+# Visiting a session acknowledges it: clear its red so the count goes down.
+# Keyed on the session id, not the pid - one process can host several sessions
+# and clicking one must not silently acknowledge its siblings.
+if [ -n "$sid" ]; then
+  sf="$HOME_DIR/sessions/$sid.json"
+  if [ -f "$sf" ] && [ "$(jq -r '.state' "$sf" 2>/dev/null)" = needs_you ]; then
+    jq '.state = "done"' "$sf" > "$sf.tmp.$$" 2>/dev/null && mv "$sf.tmp.$$" "$sf"
+  fi
+fi
+
+tty=$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')
+
+if [ -n "$tty" ] && [ "$tty" != "??" ]; then
+  for sock in "${TMUX_TMPDIR:-/tmp}"/tmux-"$(id -u)"/*; do
+    [ -S "$sock" ] || continue
+    match=$(tmux -S "$sock" list-panes -a \
+      -F '#{pane_tty}:::#{session_name}:::#{window_index}:::#{pane_index}' 2>/dev/null \
+      | grep "^/dev/$tty:::" | head -1)
+    [ -n "$match" ] || continue
+    sess=$(printf '%s' "$match" | awk -F':::' '{print $2}')
+    win=$(printf '%s' "$match" | awk -F':::' '{print $3}')
+    pane=$(printf '%s' "$match" | awk -F':::' '{print $4}')
+    run tmux -S "$sock" select-window -t "$sess:$win"
+    run tmux -S "$sock" select-pane -t "$sess:$win.$pane"
+    # prefer a client already viewing the session; else redirect the first one
+    client=$(tmux -S "$sock" list-clients -F '#{client_name}:::#{client_session}' 2>/dev/null \
+      | awk -F':::' -v s="$sess" '$2==s{print $1; exit}')
+    if [ -z "$client" ]; then
+      client=$(tmux -S "$sock" list-clients -F '#{client_name}' 2>/dev/null | head -1)
+      [ -n "$client" ] && run tmux -S "$sock" switch-client -c "$client" -t "$sess"
+    fi
+    if [ -n "$client" ]; then
+      run open -a "$TERM_APP"
+    else
+      # Nothing is attached, so a terminal must be launched with an attach
+      # command. `--args -e <cmd>` is Ghostty syntax; other terminals need
+      # their own flags, so they get focus plus the command (README documents it).
+      if [ "$TERM_APP" = Ghostty ]; then
+        run open -na Ghostty --args -e tmux -S "$sock" attach-session -t "$sess"
+      else
+        run open -a "$TERM_APP"
+        run osascript -e "display notification \"Attach manually: tmux -S $sock attach -t $sess\" with title \"agenttower\""
+      fi
+    fi
+    exit 0
+  done
+fi
+
+# Not in tmux: focus the app that owns the process, best effort.
+p=$pid
+i=0
+while [ "$p" -gt 1 ] && [ $i -lt 15 ]; do
+  cmd=$(ps -o command= -p "$p" 2>/dev/null) || break
+  case "$cmd" in
+    *Ghostty*)                          run open -a Ghostty; exit 0 ;;
+    *"Application Support/Claude"*|*Claude.app*) run open -a Claude; exit 0 ;;
+    *ChatGPT.app*)                      run open -a ChatGPT; exit 0 ;;
+    *iTerm*)                            run open -a iTerm; exit 0 ;;
+    *Terminal.app*)                     run open -a Terminal; exit 0 ;;
+  esac
+  p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ') || break
+  [ -n "$p" ] || break
+  i=$((i + 1))
+done
+
+# ponytail: last resort - it's in some terminal we could not identify
+if [ -n "$tty" ] && [ "$tty" != "??" ]; then run open -a "$TERM_APP"; exit 0; fi
+run osascript -e 'display notification "Could not locate a window for this session" with title "agenttower"'
